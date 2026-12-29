@@ -23,10 +23,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Rect;
-import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -40,26 +39,20 @@ import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.Settings;
-import android.text.SpannableString;
-import android.text.Spanned;
 import android.text.TextUtils;
-import android.text.style.AbsoluteSizeSpan;
 import android.util.ArrayMap;
 import android.util.ArraySet;
 import android.util.AttributeSet;
-import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.ViewParent;
-import android.widget.TextView;
 
+import com.android.settingslib.net.NetworkTrafficRenderer;
 import com.android.systemui.Dependency;
 import com.android.systemui.plugins.DarkIconDispatcher;
 import com.android.systemui.plugins.DarkIconDispatcher.DarkReceiver;
 import com.android.systemui.res.R;
 import com.android.systemui.tuner.TunerService;
 
-import java.text.DecimalFormat;
 import java.util.ArrayList;
 
 /**
@@ -67,11 +60,21 @@ import java.util.ArrayList;
  *
  * @hide
  */
-public class NetworkTraffic extends TextView implements DarkReceiver, StatusIconDisplayable {
+public class NetworkTraffic extends View implements DarkReceiver, StatusIconDisplayable {
 
-    private static final int MODE_UPSTREAM_AND_DOWNSTREAM = 0;
-    private static final int MODE_UPSTREAM_ONLY = 1;
-    private static final int MODE_DOWNSTREAM_ONLY = 2;
+    private static final int MODE_UPSTREAM_AND_DOWNSTREAM = NetworkTrafficRenderer.MODE_BOTH;
+    private static final int MODE_UPSTREAM_ONLY = NetworkTrafficRenderer.MODE_UPSTREAM;
+    private static final int MODE_DOWNSTREAM_ONLY = NetworkTrafficRenderer.MODE_DOWNSTREAM;
+
+    /**
+     * Status bar icons have some empty space inside their own box, the text has none. Without this
+     * the neighbors would be closer to it than to each other. The compose icons are cropped and
+     * get their spacing from the row instead.
+     */
+    private static final int ICON_INSET_DP = 2;
+
+    /** Updates in a row that have to be narrower before the view shrinks, so it does not jump. */
+    private static final int SHRINK_AFTER_UPDATES = 3;
 
     private final Monitor mMonitor;
 
@@ -82,19 +85,15 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
     private boolean isUsingQs;
     private int mTint = Color.WHITE;
 
-    /** Compose lays the view out, so the width goes through setWidth(). */
     private boolean mInCompose;
     private boolean mAttached;
     private boolean mListening;
     private int mVisibleState = STATE_ICON;
     private boolean mWantVisible;
     private boolean mShown;
-    private boolean mHideArrows;
-    private int mCurrentWidth = -1;
-
-    private CharSequence mAppliedText;
-    private int mDrawableResId;
-    private Drawable mDrawable;
+    private float mContentWidth;
+    private int mNarrowerUpdates;
+    private int mLayoutGeneration = -1;
 
     public NetworkTraffic(Context context) {
         this(context, null);
@@ -107,19 +106,6 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
     public NetworkTraffic(Context context, AttributeSet attrs, int defStyle) {
         super(context, attrs, defStyle);
         mMonitor = Monitor.get(context);
-
-        // Static styling, applied once instead of on every "enabled" tuning callback.
-        setLines(2);
-        setMaxLines(2);
-        applyBoldTypeface();
-        setLineSpacing(0f, 0.95f);
-        setLayoutDirection(View.LAYOUT_DIRECTION_LOCALE);
-        setTextDirection(View.TEXT_DIRECTION_LOCALE);
-        setTextAlignment(View.TEXT_ALIGNMENT_VIEW_END);
-        setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        setElegantTextHeight(false);
-        setIncludeFontPadding(false);
-        super.setTextColor(mTint);
 
         // Nothing to show until the monitor says otherwise.
         setVisibility(View.GONE);
@@ -148,7 +134,6 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
         mSlot = slot;
     }
 
-
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
@@ -162,6 +147,7 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
             mMonitor.addListener(this);
         }
     }
+
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
@@ -179,42 +165,56 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
     @Override
     protected void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        // TextPaint.density is only read once in the TextView constructor, so the dip based
-        // spans would keep resolving against the old density after a display size change.
-        getPaint().density = getResources().getDisplayMetrics().density;
-        mAppliedText = null;
-        // Font weight adjustment (Bold text) / font changes arrive via configuration.
-        applyBoldTypeface();
-        mCurrentWidth = -1;
-        mDrawableResId = -1;
-        mMonitor.onConfigurationChanged();
+        mMonitor.onConfigurationChanged(getResources().getDisplayMetrics().density);
+        mLayoutGeneration = -1;
         if (mListening) {
             onTrafficStateChanged();
-        } else {
-            updateWidth();
         }
     }
 
     private void onTrafficStateChanged() {
         final Monitor m = mMonitor;
-        final boolean want = m.mShow;
-        if (want) {
-            if (m.mText != mAppliedText) {
-                mAppliedText = m.mText;
-                setText(m.mText);
+        mWantVisible = m.mShow;
+        if (mWantVisible) {
+            final float width = m.mRenderer.measureWidth();
+            if (mLayoutGeneration != m.mLayoutGeneration || width > mContentWidth) {
+                setContentWidth(width);
+            } else if (width < mContentWidth && ++mNarrowerUpdates >= SHRINK_AFTER_UPDATES) {
+                setContentWidth(width);
+            } else if (width == mContentWidth) {
+                mNarrowerUpdates = 0;
             }
-            updateDrawable(m.mDrawableRes);
-        }
-        if (want != mWantVisible || m.mArrowsHidden != mHideArrows || mCurrentWidth < 0) {
-            final boolean wantChanged = want != mWantVisible;
-            mWantVisible = want;
-            mHideArrows = m.mArrowsHidden;
-            updateWidth();
-            if (wantChanged) {
-                requestLayout();
-            }
+            mLayoutGeneration = m.mLayoutGeneration;
+            setContentDescription(m.mRenderer.describe());
+            invalidate();
         }
         updateVisibility();
+    }
+
+    private void setContentWidth(float width) {
+        mContentWidth = width;
+        mNarrowerUpdates = 0;
+        requestLayout();
+    }
+
+    /** The same on both sides, so that the indicator is in the middle between its neighbors. */
+    private float getSidePadding() {
+        return (mMonitor.mPaddingDp + (mInCompose ? 0 : ICON_INSET_DP))
+                * getResources().getDisplayMetrics().density;
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        final int width = (int) Math.ceil(mContentWidth + 2 * getSidePadding());
+        final int height = getResources().getDimensionPixelSize(
+                R.dimen.status_bar_icon_container_height);
+        setMeasuredDimension(resolveSize(width, widthMeasureSpec),
+                resolveSize(height, heightMeasureSpec));
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        mMonitor.mRenderer.draw(canvas, 0, getWidth(), getHeight(), mTint);
     }
 
     private boolean canShowTraffic() {
@@ -238,61 +238,10 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
         }
     }
 
-    private void updateWidth() {
-        final ViewGroup.LayoutParams lp = getLayoutParams();
-        if (lp == null && !mInCompose) return;
-        int width = 0;
-        if (mWantVisible) {
-            final float density = getResources().getDisplayMetrics().density;
-            width = (int) ((mHideArrows ? 18 : 30) * density);
-        }
-        if (mInCompose) {
-            if (width == mCurrentWidth) return;
-            mCurrentWidth = width;
-            setWidth(width);
-            return;
-        }
-        if (width == mCurrentWidth && lp.width == width) return;
-        mCurrentWidth = width;
-        lp.width = width;
-        setLayoutParams(lp);
-    }
-
-    private void updateDrawable(int resId) {
-        if (resId == mDrawableResId) return;
-        mDrawableResId = resId;
-        Drawable drawable = null;
-        if (resId != 0) {
-            drawable = getContext().getDrawable(resId);
-            if (drawable != null) {
-                // mutate(): vector constant state (incl. tint) is shared between instances,
-                // e.g. dark status bar vs. white shade header.
-                drawable = drawable.mutate();
-                drawable.setTint(mTint);
-            }
-        }
-        mDrawable = drawable;
-        setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, drawable, null);
-    }
-
-    @Override
     public void setTextColor(int color) {
+        if (color == mTint) return;
         mTint = color;
-        super.setTextColor(color);
-        if (mDrawable != null) {
-            mDrawable.setTint(color);
-        }
-    }
-
-    private void applyBoldTypeface() {
-        final String txtFont = getResources().getString(
-                com.android.internal.R.string.config_bodyFontFamily);
-        final Typeface base = Typeface.create(txtFont, Typeface.NORMAL);
-        // Request an explicit weight instead of the BOLD style bit so variable/multi-weight
-        // families resolve to a real bold instance. TextView#setTypeface() adds the
-        // "Bold text" accessibility adjustment on top of this.
-        final Typeface bold = Typeface.create(base, 700, false);
-        setTypeface(bold);
+        invalidate();
     }
 
     public void setIsUsingQs(boolean value) {
@@ -383,6 +332,10 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
                 "system:" + Settings.System.NETWORK_TRAFFIC_REFRESH_INTERVAL;
         private static final String NETWORK_TRAFFIC_HIDEARROW =
                 "system:" + Settings.System.NETWORK_TRAFFIC_HIDEARROW;
+        private static final String NETWORK_TRAFFIC_STYLE =
+                "system:" + Settings.System.NETWORK_TRAFFIC_STYLE;
+        private static final String NETWORK_TRAFFIC_PADDING =
+                "system:" + Settings.System.NETWORK_TRAFFIC_PADDING;
 
         private static Monitor sInstance;
 
@@ -407,11 +360,11 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build();
 
-        private final AbsoluteSizeSpan mSpeedSpan = new AbsoluteSizeSpan(7, true);
-        private final AbsoluteSizeSpan mUnitSpan = new AbsoluteSizeSpan(6, true);
-        private DecimalFormat mFormat02;
-        private DecimalFormat mFormat20;
-        private DecimalFormat mFormat11;
+        private final NetworkTrafficRenderer mRenderer;
+        private int mStyle = NetworkTrafficRenderer.STYLE_DEFAULT;
+        private int mPaddingDp;
+        /** Goes up when a setting changes the size, so that the views do not wait to shrink. */
+        private int mLayoutGeneration;
 
         private boolean mEnabled;
         private int mMode = MODE_UPSTREAM_AND_DOWNSTREAM;
@@ -433,11 +386,7 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
         private volatile DefaultCallback mDefaultCallback;
 
         private boolean mShow;
-        private CharSequence mText = "";
-        private int mDrawableRes;
-        private boolean mArrowsHidden;
-        private String mLastNumber;
-        private int mLastUnitRes;
+        private int mShownGeneration = -1;
 
         private final ArrayMap<Network, String> mBgIfaces = new ArrayMap<>();
         private final ArraySet<String> mBgIfaceNames = new ArraySet<>();
@@ -470,13 +419,26 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
                     new HandlerThread(TAG, Process.THREAD_PRIORITY_BACKGROUND);
             thread.start();
             mBgHandler = new Handler(thread.getLooper());
-            createFormatters();
+            mRenderer = new NetworkTrafficRenderer(
+                    context.getResources().getDisplayMetrics().density, this::getUnit);
+            updateFont();
         }
 
-        private void createFormatters() {
-            mFormat02 = new DecimalFormat("0.##");
-            mFormat20 = new DecimalFormat("##0");
-            mFormat11 = new DecimalFormat("#0.#");
+        private void updateFont() {
+            mRenderer.setFontFamily(mContext.getString(
+                    com.android.internal.R.string.config_bodyFontFamily));
+        }
+
+        private String getUnit(boolean bits, int prefix) {
+            final int res = switch (prefix) {
+                case 0 -> bits ? R.string.kilobitspersecond_short
+                        : R.string.kilobytespersecond_short;
+                case 1 -> bits ? R.string.megabitspersecond_short
+                        : R.string.megabytespersecond_short;
+                default -> bits ? R.string.gigabitspersecond_short
+                        : R.string.gigabytespersecond_short;
+            };
+            return mContext.getString(res);
         }
 
         void addListener(NetworkTraffic view) {
@@ -491,7 +453,9 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
                         NETWORK_TRAFFIC_AUTOHIDE_THRESHOLD,
                         NETWORK_TRAFFIC_UNITS,
                         NETWORK_TRAFFIC_REFRESH_INTERVAL,
-                        NETWORK_TRAFFIC_HIDEARROW);
+                        NETWORK_TRAFFIC_HIDEARROW,
+                        NETWORK_TRAFFIC_STYLE,
+                        NETWORK_TRAFFIC_PADDING);
             }
             updateRunning();
             view.onTrafficStateChanged();
@@ -506,11 +470,10 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
             updateRunning();
         }
 
-        void onConfigurationChanged() {
-            createFormatters();
-            mLastNumber = null;
-            mLastUnitRes = 0;
-            updateDisplay();
+        void onConfigurationChanged(float density) {
+            mRenderer.onConfigurationChanged(density);
+            updateFont();
+            mLayoutGeneration++;
         }
 
         @Override
@@ -534,7 +497,6 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
                     break;
                 case NETWORK_TRAFFIC_UNITS:
                     mUnits = TunerService.parseInteger(newValue, 1);
-                    mLastNumber = null;
                     break;
                 case NETWORK_TRAFFIC_REFRESH_INTERVAL:
                     mRefreshIntervalMs =
@@ -543,9 +505,22 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
                 case NETWORK_TRAFFIC_HIDEARROW:
                     mHideArrows = TunerService.parseIntegerSwitch(newValue, false);
                     break;
+                case NETWORK_TRAFFIC_STYLE:
+                    mStyle = TunerService.parseInteger(newValue,
+                            NetworkTrafficRenderer.STYLE_DEFAULT);
+                    break;
+                case NETWORK_TRAFFIC_PADDING:
+                    mPaddingDp = Math.clamp(TunerService.parseInteger(newValue, 0), 0,
+                            NetworkTrafficRenderer.MAX_PADDING_DP);
+                    break;
                 default:
                     return;
             }
+            mRenderer.setStyle(mStyle);
+            mRenderer.setMode(mMode);
+            mRenderer.setBits(mUnits == 0);
+            mRenderer.setHideArrows(mHideArrows);
+            mLayoutGeneration++;
             updateDisplay();
         }
 
@@ -730,102 +705,13 @@ public class NetworkTraffic extends TextView implements DarkReceiver, StatusIcon
                     || (showDownstream && rx > mAutoHideThreshold);
             final boolean active = mRunning && mHasInternet && (!mAutoHide || aboveThreshold);
 
-            int subMode = MODE_UPSTREAM_AND_DOWNSTREAM;
-            CharSequence text = mText;
-            if (active) {
-                if (showUpstream && showDownstream) {
-                    if (tx > rx) {
-                        text = buildText(tx);
-                        subMode = MODE_UPSTREAM_ONLY;
-                    } else if (tx < rx) {
-                        text = buildText(rx);
-                        subMode = MODE_DOWNSTREAM_ONLY;
-                    } else {
-                        text = buildText(rx);
-                    }
-                } else if (showDownstream) {
-                    text = buildText(rx);
-                } else if (showUpstream) {
-                    text = buildText(tx);
-                }
-            }
-            final boolean show = active && !TextUtils.isEmpty(text);
-
-            final int drawableRes;
-            if (mHideArrows) {
-                drawableRes = 0;
-            } else if (tx <= 0 && rx <= 0) {
-                drawableRes = R.drawable.stat_sys_network_traffic;
-            } else if (mMode == MODE_UPSTREAM_ONLY || subMode == MODE_UPSTREAM_ONLY) {
-                drawableRes = R.drawable.stat_sys_network_traffic_up;
-            } else if (mMode == MODE_DOWNSTREAM_ONLY || subMode == MODE_DOWNSTREAM_ONLY) {
-                drawableRes = R.drawable.stat_sys_network_traffic_down;
-            } else {
-                drawableRes = R.drawable.stat_sys_network_traffic_updown;
-            }
-
-            if (show == mShow && text == mText && drawableRes == mDrawableRes
-                    && mHideArrows == mArrowsHidden) {
-                return;
-            }
-            mShow = show;
-            mText = text;
-            mDrawableRes = drawableRes;
-            mArrowsHidden = mHideArrows;
+            final boolean changed = mRenderer.setSpeeds(tx, rx);
+            if (active == mShow && !changed && mShownGeneration == mLayoutGeneration) return;
+            mShow = active;
+            mShownGeneration = mLayoutGeneration;
             for (int i = mListeners.size() - 1; i >= 0; i--) {
                 mListeners.valueAt(i).onTrafficStateChanged();
             }
-        }
-
-        private CharSequence buildText(long speed) {
-            final boolean bits = mUnits == 0;
-            if (bits) speed *= 8;
-
-            final String number;
-            final int unitRes;
-            if (speed >= GIGA) {
-                number = mFormat02.format(speed / (double) GIGA);
-                unitRes = bits ? R.string.gigabitspersecond_short
-                        : R.string.gigabytespersecond_short;
-            } else if (speed >= 100 * MEGA) {
-                number = mFormat20.format(speed / (double) MEGA);
-                unitRes = bits ? R.string.megabitspersecond_short
-                        : R.string.megabytespersecond_short;
-            } else if (speed >= 10 * MEGA) {
-                number = mFormat11.format(speed / (double) MEGA);
-                unitRes = bits ? R.string.megabitspersecond_short
-                        : R.string.megabytespersecond_short;
-            } else if (speed >= MEGA) {
-                number = mFormat02.format(speed / (double) MEGA);
-                unitRes = bits ? R.string.megabitspersecond_short
-                        : R.string.megabytespersecond_short;
-            } else if (speed >= 100 * KILO) {
-                number = mFormat20.format(speed / (double) KILO);
-                unitRes = bits ? R.string.kilobitspersecond_short
-                        : R.string.kilobytespersecond_short;
-            } else if (speed >= 10 * KILO) {
-                number = mFormat11.format(speed / (double) KILO);
-                unitRes = bits ? R.string.kilobitspersecond_short
-                        : R.string.kilobytespersecond_short;
-            } else {
-                number = mFormat02.format(speed / (double) KILO);
-                unitRes = bits ? R.string.kilobitspersecond_short
-                        : R.string.kilobytespersecond_short;
-            }
-
-            if (unitRes == mLastUnitRes && number.equals(mLastNumber)) {
-                return mText;
-            }
-            mLastUnitRes = unitRes;
-            mLastNumber = number;
-
-            final String unit = mContext.getString(unitRes);
-            final SpannableString speedString = new SpannableString(number);
-            speedString.setSpan(mSpeedSpan, 0, number.length(),
-                    Spanned.SPAN_INCLUSIVE_INCLUSIVE);
-            final SpannableString unitString = new SpannableString(unit);
-            unitString.setSpan(mUnitSpan, 0, unit.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
-            return TextUtils.concat(speedString, "\n", unitString);
         }
 
         private final class TrafficCallback extends ConnectivityManager.NetworkCallback {

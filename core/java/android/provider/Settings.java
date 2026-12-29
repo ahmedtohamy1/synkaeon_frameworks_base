@@ -7062,6 +7062,20 @@ public final class Settings {
         public static final String NETWORK_TRAFFIC_HIDEARROW = "network_traffic_hidearrow";
 
         /**
+         * Look of the network traffic indicator, see NetworkTrafficRenderer
+         * @hide
+         */
+        @android.annotation.Hide
+        public static final String NETWORK_TRAFFIC_STYLE = "network_traffic_style";
+
+        /**
+         * Space that is added to each side of the network traffic indicator, in dp
+         * @hide
+         */
+        @android.annotation.Hide
+        public static final String NETWORK_TRAFFIC_PADDING = "network_traffic_padding";
+
+        /**
          * Whether to show the carrier name on the lockscreen
          * @hide
          */
